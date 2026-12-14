@@ -105,7 +105,7 @@ fi
 # ===========================================
 
 # ================= 配置区 =================
-MAX_JOBS=8  # 同时并行执行的任务数，建议根据 NPU 负载调整
+MAX_JOBS=8  # 同时并行执行的任务数（无 A3_DEVICE_LIST 的兼容路径使用），建议根据 NPU 负载调整
 # 显存峰值接近整卡容量的脚本，并发时会互相挤掉显存，匹配到的用一把锁串行执行
 EXCLUSIVE_PATTERN='^\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|torch_tl_ascend/test_example\.sh)$'
 export TILELANG_AUTO_TUNING_CPU_COUNTS=4 # for autotuner
@@ -444,75 +444,159 @@ fi
 # 注意：我们通过文件描述符或子进程退出码来统计结果
 temp_dir=$(mktemp -d) # 创建临时目录仅用于存放结果标记文件，不存日志
 
-for script in "${all_scripts[@]}"; do
-    total_scripts=$((total_scripts + 1))
+# 多卡动态调度：当环境提供 A3_DEVICE_LIST（容器内逻辑设备编号，由 CI 经
+# -e 注入）时，为列表中的每张卡启动一个 worker，worker 循环领取任务；每张卡
+# 同一时刻最多运行一个顶层 example。worker 在子进程环境里显式设置
+# ASCEND_RT_VISIBLE_DEVICES=<该卡逻辑编号>，变量只在 worker 子 shell 内生效，
+# 不污染后续 pytest 阶段。没有设备列表（A2/非 A3/本地手工调用）时保持原有
+# MAX_JOBS 并行逻辑不变。
+DEVICE_SCHEDULER=false
+if [[ -n "${A3_DEVICE_LIST:-}" && "${A3_DEVICE_LIST}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    IFS=',' read -ra SCHED_DEVICES <<< "${A3_DEVICE_LIST}"
+    DEVICE_SCHEDULER=true
+    echo "Multi-device example scheduler: ${#SCHED_DEVICES[@]} device(s) -> ${A3_DEVICE_LIST}"
+fi
 
-    # 启动后台子进程
-    {
-        # 判断是否为自定义任务
-        if [[ "$script" == CUSTOM_TASK::* ]]; then
-            # 提取任务信息（去掉前缀后按 | 分割: 目录|命令|显示名称）
-            task_info=${script#CUSTOM_TASK::}
-            task_dir=$(echo "$task_info" | cut -d'|' -f1)
-            task_cmd=$(echo "$task_info" | cut -d'|' -f2)
-            display_name=$(echo "$task_info" | cut -d'|' -f3)
+# 运行单个任务（脚本或自定义任务）：输出 [PASSED]/[FAILED]，成功时写
+# pass_<序号> 标记文件。$1=任务引用 $2=序号 $3=目标设备（可为空：沿用环境行为）
+run_one_task() {
+    local script="$1" ord="$2" dev="$3"
+    local output exit_code last_line current_script_ref
+    local task_info task_dir task_cmd display_name script_dir script_name exclusive safe_name
+    local dev_prefix=()
+    [ -n "$dev" ] && dev_prefix=(env ASCEND_RT_VISIBLE_DEVICES="$dev")
 
-            # 在指定目录下执行指定命令
-            output=$(cd "$task_dir" && eval "$task_cmd" 2>&1)
-            exit_code=$?
-            current_script_ref="$display_name"
-        else
-            # 原有普通脚本执行逻辑
-            script_dir=$(dirname "$script")
-            script_name=$(basename "$script")
-            current_script_ref="$script"
+    # 判断是否为自定义任务
+    if [[ "$script" == CUSTOM_TASK::* ]]; then
+        task_info=${script#CUSTOM_TASK::}
+        task_dir=$(echo "$task_info" | cut -d'|' -f1)
+        task_cmd=$(echo "$task_info" | cut -d'|' -f2)
+        display_name=$(echo "$task_info" | cut -d'|' -f3)
+        output=$(cd "$task_dir" && "${dev_prefix[@]}" eval "$task_cmd" 2>&1)
+        exit_code=$?
+        current_script_ref="$display_name"
+    else
+        script_dir=$(dirname "$script")
+        script_name=$(basename "$script")
+        current_script_ref="$script"
 
-            exclusive=()
-            [[ "$script" =~ $EXCLUSIVE_PATTERN ]] && exclusive=(flock "$temp_dir/exclusive.lock")
+        exclusive=()
+        [[ "$script" =~ $EXCLUSIVE_PATTERN ]] && exclusive=(flock "$temp_dir/exclusive.lock")
 
-            # 执行脚本并捕获输出到变量，不在磁盘生成日志文件
-            if [[ "$script" == *.py ]]; then
-                if [ "$ENABLE_COVERAGE" = true ]; then
-                    # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
-                    # 每个脚本使用独立的 coverage 文件名，避免并行冲突
-                    safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
-                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" "${exclusive[@]}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
-                    exit_code=$?
-                else
-                    output=$(cd "$script_dir" && "${exclusive[@]}" python "$script_name" 2>&1)
-                    exit_code=$?
-                fi
+        # 执行脚本并捕获输出到变量，不在磁盘生成日志文件
+        if [[ "$script" == *.py ]]; then
+            if [ "$ENABLE_COVERAGE" = true ]; then
+                # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
+                # 每个脚本使用独立的 coverage 文件名，避免并行冲突
+                safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
+                output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" "${exclusive[@]}" "${dev_prefix[@]}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
+                exit_code=$?
             else
-                output=$(cd "$script_dir" && "${exclusive[@]}" bash "$script_name" 2>&1)
+                output=$(cd "$script_dir" && "${exclusive[@]}" "${dev_prefix[@]}" python "$script_name" 2>&1)
                 exit_code=$?
             fi
-        fi
-
-        # 结果判定逻辑
-        # 1. 进程必须正常退出
-        # 2. 任务还必须匹配 KERNEL OUTPUT MATCH 或 TEST PASSED!
-        last_line=$(echo "$output" | tail -n 1)
-        if (( exit_code == 0 )) && {
-            [[ "$output" =~ [Kk][Ee][Rr][Nn][Ee][Ll][[:space:]][Oo][Uu][Tt][Pp][Uu][Tt][[:space:]][Mm][Aa][Tt][Cc][Hh] ]] ||
-            [[ "$output" =~ [Tt][Ee][Ss][Tt][[:space:]][Pp][Aa][Ss][Ss][Ee][Dd][!] ]]
-        }; then
-            echo "[PASSED] $current_script_ref"
-            touch "$temp_dir/pass_$total_scripts"
         else
-            echo "[FAILED] $current_script_ref (Exit: $exit_code)"
-            echo "  Last line: $last_line"
-            # 失败时打印最后5行方便调试
-            echo "$output" | tail -n 5 | sed 's/^/  /'
+            output=$(cd "$script_dir" && "${exclusive[@]}" "${dev_prefix[@]}" bash "$script_name" 2>&1)
+            exit_code=$?
         fi
-    } &
-
-    # 并发控制
-    if [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; then
-        wait -n
     fi
-done
 
-wait # 等待所有任务完成
+    # 结果判定逻辑
+    # 1. 进程必须正常退出
+    # 2. 任务还必须匹配 KERNEL OUTPUT MATCH 或 TEST PASSED!
+    last_line=$(echo "$output" | tail -n 1)
+    if (( exit_code == 0 )) && {
+        [[ "$output" =~ [Kk][Ee][Rr][Nn][Ee][Ll][[:space:]][Oo][Uu][Tt][Pp][Uu][Tt][[:space:]][Mm][Aa][Tt][Cc][Hh] ]] ||
+        [[ "$output" =~ [Tt][Ee][Ss][Tt][[:space:]][Pp][Aa][Ss][Ss][Ee][Dd][!] ]]
+    }; then
+        echo "[PASSED] $current_script_ref"
+        touch "$temp_dir/pass_$ord"
+    else
+        echo "[FAILED] $current_script_ref (Exit: $exit_code)"
+        echo "  Last line: $last_line"
+        # 失败时打印最后5行方便调试
+        echo "$output" | tail -n 5 | sed 's/^/  /'
+    fi
+}
+
+# 调度器共享任务队列：原子地领取下一个任务文件路径，无任务时输出空串。
+# 多个 worker 通过 flock 串行推进队列游标，不会领取到同一个任务。
+scheduler_next_task() {
+    local n task_file
+    exec 9>"$temp_dir/queue.lock"
+    flock 9
+    n=$(cat "$temp_dir/queue_cursor" 2>/dev/null || echo 0)
+    task_file="$temp_dir/task_$n"
+    if [ -f "$task_file" ]; then
+        echo "$((n + 1))" > "$temp_dir/queue_cursor"
+        echo "$task_file"
+    else
+        echo ""
+    fi
+    flock -u 9
+    exec 9>&-
+}
+
+# 单卡 worker：循环领取任务直到队列耗尽。任务序号与收集顺序一致，
+# 用于 pass_<序号> 标记文件，保证结果统计与原逻辑一致。
+example_worker() {
+    local dev="$1" task_file script ord
+    while true; do
+        task_file=$(scheduler_next_task) || break
+        [ -n "$task_file" ] || break
+        ord=$(basename "$task_file" | sed 's/^task_//')
+        script=$(< "$task_file")
+        run_one_task "$script" "$ord" "$dev"
+    done
+}
+
+if [ "$DEVICE_SCHEDULER" = true ]; then
+    # 写入任务队列（序号即 pass 文件序号）
+    echo 0 > "$temp_dir/queue_cursor"
+    for idx in "${!all_scripts[@]}"; do
+        printf '%s' "${all_scripts[$idx]}" > "$temp_dir/task_$idx"
+    done
+    total_scripts=${#all_scripts[@]}
+
+    sched_worker_pids=()
+    sched_cleanup() {
+        local p
+        for p in "${sched_worker_pids[@]}"; do
+            [ -n "$p" ] && kill "$p" 2>/dev/null || true
+        done
+        sleep 1
+        for p in "${sched_worker_pids[@]}"; do
+            [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
+        done
+        rm -rf "$temp_dir" 2>/dev/null || true
+    }
+    # 取消/中断时终止本次启动的 worker（仅按记录的 PID，不用全局 pkill），
+    # 并清理本次调度临时目录；worker 均继承 CI_EXEC_TAG，仍受 CI 侧清理覆盖。
+    trap 'sched_cleanup; exit 130' INT TERM
+    trap 'sched_cleanup' EXIT
+
+    for dev in "${SCHED_DEVICES[@]}"; do
+        example_worker "$dev" &
+        sched_worker_pids+=("$!")
+    done
+    sched_worker_fail=0
+    for pid in "${sched_worker_pids[@]}"; do
+        wait "$pid" || sched_worker_fail=1
+    done
+    sched_worker_pids=() # 已全部回收，避免 EXIT trap 误杀复用 PID
+else
+    # 原有 MAX_JOBS 并行逻辑（无设备列表时的兼容路径）
+    for script in "${all_scripts[@]}"; do
+        total_scripts=$((total_scripts + 1))
+        run_one_task "$script" "$total_scripts" "" &
+
+        # 并发控制
+        if [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; then
+            wait -n
+        fi
+    done
+    wait # 等待所有任务完成
+fi
 
 # 3. 统计结果
 passed_scripts=$(ls "$temp_dir" | grep "pass_" | wc -l)
@@ -520,6 +604,11 @@ failed_scripts=$((total_scripts - passed_scripts))
 rm -rf "$temp_dir" # 清理计数文件
 bench_exit_code=0
 if (( failed_scripts > 0 )); then
+    bench_exit_code=1
+fi
+if [ "$DEVICE_SCHEDULER" = true ] && [ "$sched_worker_fail" = 1 ]; then
+    # worker 意外退出（如被信号终止）可能导致任务未执行；未执行任务已计入
+    # failed_scripts，这里再兜底保证退出码非零，避免误报全绿。
     bench_exit_code=1
 fi
 
