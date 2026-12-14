@@ -472,7 +472,13 @@ run_one_task() {
         task_dir=$(echo "$task_info" | cut -d'|' -f1)
         task_cmd=$(echo "$task_info" | cut -d'|' -f2)
         display_name=$(echo "$task_info" | cut -d'|' -f3)
-        output=$(cd "$task_dir" && "${dev_prefix[@]}" eval "$task_cmd" 2>&1)
+        # eval 是 shell 内建，不能经 env 启动；用赋值前缀把设备变量注入
+        # eval 派生的命令环境。
+        if [ -n "$dev" ]; then
+            output=$(cd "$task_dir" && ASCEND_RT_VISIBLE_DEVICES="$dev" eval "$task_cmd" 2>&1)
+        else
+            output=$(cd "$task_dir" && eval "$task_cmd" 2>&1)
+        fi
         exit_code=$?
         current_script_ref="$display_name"
     else
